@@ -1,0 +1,39 @@
+#ifndef PROJ_PAGE_APPLE_H
+#define PROJ_PAGE_APPLE_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*********************
+ *      INCLUDES
+ *********************/
+#include "../lvgl/lvgl.h"
+#include "lv_drv_conf.h"
+#include "../lv_lib_100ask/lv_lib_100ask.h"
+#include "page_manager.h"
+#include "platform/ff_player.h"
+#include "platform/audio_ctrl.h"
+
+/*********************
+ *      DEFINES
+ *********************/
+
+/**********************
+ *      TYPEDEFS
+ **********************/
+
+/**********************
+ * GLOBAL PROTOTYPES
+ **********************/
+lv_obj_t * page_apple(char * filename);
+
+/**********************
+ *      MACROS
+ **********************/
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif
