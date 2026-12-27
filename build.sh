@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-TOOLCHAIN="${T10_TOOLCHAIN:-$HOME/toolchain-sunxi-musl/toolchain}"
+TOOLCHAIN="${T10_TOOLCHAIN:-/home/ain/toolchain-sunxi-musl/toolchain}"
 CROSS="$TOOLCHAIN/bin/arm-openwrt-linux-muslgnueabi-"
 
 if [ ! -x "${CROSS}gcc" ]; then
@@ -30,3 +30,8 @@ fi
 make -j"$(nproc)"
 file demo
 "${CROSS}readelf" -h demo | grep -E 'Class:|Machine:|Flags:' || true
+
+# Tiny standalone supervisor (no LVGL dependency).
+"${CC}" -Os -Wall -Wextra -Werror -s -o ymd supervisor/ymd.c
+file ymd
+"${CROSS}readelf" -h ymd | grep -E 'Class:|Machine:|Flags:' || true

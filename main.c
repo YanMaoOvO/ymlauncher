@@ -15,6 +15,9 @@
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #include <string.h>
+#include <signal.h>
+#include <errno.h>
+#include <linux/input.h>
 #include "platform/audio_ctrl.h"
 
 //请教DeepSeek实现了简易页面管理器，100ask那个实际上不太好用……
@@ -37,14 +40,13 @@ char homepath[PATH_MAX_LENGTH] = {0};
 int dispd  = 0;     // 背光
 int fbd    = 0;     // 帧缓冲设备
 int powerd = 0;     //电源按钮
-int homed  = 0;     // 主页按钮
 
 uint32_t sleepTs      = -1;
-uint32_t homeClickTs = -1;
-uint32_t backgroundTs = -1;
 
 bool deepSleep  = false;
 bool dontDeepSleep  = false;
+bool managedMode = false;
+static volatile sig_atomic_t exitRequested = 0;
 
 extern void lcdBrightness(int brightness);
 extern void sysSleep(void);
@@ -52,21 +54,24 @@ extern void sysWake(void);
 extern void sysDeepSleep(void);
 extern void setDontDeepSleep(bool b);
 extern void switchRobot(void);
-extern void switchBackground(void);
-extern void switchForeground(void);
 
 extern lv_style_t getFontStyle(const char * filename, uint16_t weight, uint16_t style);
 
 extern uint32_t tick_get(void);
 
 void readKeyPower(void);
-void readKeyHome(void);
 void lcdOpen(void);
 void lcdClose(void);
 void touchOpen(void);
 void touchClose(void);
 
 static lv_style_t style_default;
+
+static void handleTerminate(int sig)
+{
+    (void)sig;
+    exitRequested = 1;
+}
 
 int main(int argc, char *argv[])
 {
@@ -81,12 +86,7 @@ int main(int argc, char *argv[])
     bool isDaemonMode = true;
     const char * start_page = "main";
 
-    powerd = open("/dev/input/event1", O_RDWR);
-    fcntl(powerd, 4, 2048);
-    homed = open("/dev/input/event2", O_RDWR);
-    fcntl(homed, 4, 2048);
-
-    for (uint32_t i = 0; i < argc; i++)
+    for (uint32_t i = 1; i < (uint32_t)argc; i++)
     {
         char * arg = argv[i];
         printf("argv[%d] = %s\n", i, arg);
@@ -96,22 +96,45 @@ int main(int argc, char *argv[])
         if(strncmp(arg, "--page=", 7) == 0) {
             start_page = arg + 7;
         }
-
+        if(strcmp(arg, "--managed") == 0) {
+            managedMode = true;
+        }
         if(strcmp(arg, "-w") == 0) {
-            daemon(1, 0);
-            switchBackground();
-            while(1) {
-                usleep(25000);
-                readKeyHome();
-            }
+            fprintf(stderr, "[-w] legacy background mode was removed; use ymd supervisor\n");
+            return 2;
         }
     }
 
-	printf("kill robot\n");
-	system("killall robotd");
-    system("killall robot_run");
-    system("killall robot_run_1");
-    usleep(100000);
+    /*
+     * The launcher no longer kills the stock boot chain.  In managed mode the
+     * tiny ymd supervisor owns the T key, SIGSTOPs robot_run, captures the
+     * stock framebuffer and starts this foreground process.  Exiting here (or
+     * being terminated) makes ymd restore the captured frame and SIGCONT the
+     * stock process.
+     */
+    if(managedMode) {
+        isDaemonMode = false;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handleTerminate;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        printf("[managed] supervisor-owned foreground mode\n");
+    }
+
+    /* Power key only.  The T key (event2) belongs exclusively to ymd. */
+    powerd = open("/dev/input/event1", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if(powerd >= 0) {
+        int flags = fcntl(powerd, F_GETFL, 0);
+        if(flags >= 0) fcntl(powerd, F_SETFL, flags | O_NONBLOCK);
+        if(managedMode && ioctl(powerd, EVIOCGRAB, (void *)1) < 0) {
+            fprintf(stderr, "[managed] grab event1 failed: %s\n", strerror(errno));
+        }
+    }
+    else {
+        fprintf(stderr, "[input] open /dev/input/event1 failed: %s\n", strerror(errno));
+    }
 
     getcwd(homepath, PATH_MAX_LENGTH);
 
@@ -211,33 +234,36 @@ int main(int argc, char *argv[])
     }
     printf("[init] start page '%s' opened\n", start_page);
 
-    while(1) {
-        readKeyHome();
-        if(backgroundTs == -1){
-            readKeyPower();
-         	if(sleepTs == -1) {
-            	lv_timer_handler();
-	            usleep(5000);
-            }
-            else {
-                if(dontDeepSleep) 
-                    sleepTs = tick_get();
+    if(managedMode) {
+        /*
+         * Keep the CPU and ADB alive while the launcher is the foreground UI.
+         * The power key may still switch the panel off/on with lcdClose/Open.
+         * The legacy Q3 "mem" suspend is for the standalone debug program only.
+         */
+        dontDeepSleep = true;
+        printf("[managed] automatic deep sleep disabled for remote access\n");
+    }
 
-                else if(!deepSleep && tick_get() - sleepTs >= 60000) 
-                    sysDeepSleep();
-                
-                usleep(25000);
-            }
+    while(!exitRequested) {
+        readKeyPower();
+        if(sleepTs == -1) {
+            lv_timer_handler();
+            usleep(5000);
         }
         else {
+            if(dontDeepSleep)
+                sleepTs = tick_get();
+            else if(!deepSleep && tick_get() - sleepTs >= 60000)
+                sysDeepSleep();
             usleep(25000);
         }
     }
 
-    if(fbd) close(fbd);
+    printf("[managed] exit requested; closing launcher devices\n");
+    t10_fb_deinit();
     if(dispd) close(dispd);
-    if(homed) close(homed);
     if(powerd) close(powerd);
+    printf("[managed] cleanup complete\n");
     return 0;
 }
 
@@ -313,26 +339,6 @@ void readKeyPower(void) {
 	}
 }
 
-void readKeyHome(void) {
-	char buffer[16] = {0};
-	while (read(homed, buffer, 0x10u) > 0) {
-		if(buffer[10] != 0x73) return;
-
-		if(buffer[12] == 0x00) {
-			printf("[key]home_up\n");
-            uint32_t ts = tick_get();
-            if(homeClickTs != -1 && ts - homeClickTs <= 300){
-                switchForeground();
-                homeClickTs = -1;
-            } else {
-                homeClickTs = ts;
-            }
-        } else {
-            printf("[key]home_down\n");
-        }
-    }
-}
-
 void sysWake(void) {
     if(sleepTs != -1) {
         deepSleep = false;
@@ -370,35 +376,13 @@ void setDontDeepSleep(bool b){
 
 void switchRobot(void){
     /*
-     * The Q3 helper scripts are not present in this T10 deployment.  Rebooting
-     * is the reversible way back to the stock firmware: the factory init
-     * scripts start /mnt/app/firmware/robot_run again after a normal reboot.
-     * No partition, rootfs or vendor file is modified by this exit path.
+     * In managed mode the parent ymd owns the stock process.  Leaving this
+     * foreground child is the hand-off: ymd restores the stock framebuffer and
+     * SIGCONTs robot_run.  There is no reboot and no process is killed.
      */
-    printf("[sys] leaving port: reboot to stock firmware\n");
-    system("sync");
-    system("reboot");
-}
-
-void switchBackground(void){
-    if(backgroundTs != -1) return;
-    backgroundTs = tick_get();
-    sleepTs    = -1;
-    if(fbd) close(fbd);
-    if(dispd) close(dispd);
-    if(powerd) close(powerd);
-}
-
-void switchForeground(void)
-{
-    if(backgroundTs == -1) return;
-
-    chdir(homepath);
-    system("chmod 777 switch_foreground");
-    system("sh ./switch_foreground &");
-    // 等待自己被脚本杀死，然后开始新的轮回
-    // 因为这里确实处理不好设备占用问题，只能把两个全杀了再重启自己
-    sleep(114514);
+    printf("[managed] Stock Firmware requested; handing back to ymd\n");
+    fflush(stdout);
+    exitRequested = 1;
 }
 
 lv_style_t getFontStyle(const char *filename, uint16_t weight, uint16_t font_style)

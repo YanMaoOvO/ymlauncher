@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "t10_fb.h"
@@ -31,6 +32,16 @@ bool t10_input_init(void)
     if(input_fd < 0) {
         fprintf(stderr, "[t10-input] open /dev/input/event0 failed: %s\n", strerror(errno));
         return false;
+    }
+    /*
+     * While the Launcher owns the panel, yield the touchscreen exclusively to
+     * this process.  Without the grab, touches delivered to the stopped stock
+     * robot_run would accumulate in its evdev client queue and be replayed
+     * when it is resumed, causing phantom clicks in the original UI.
+     * Closing input_fd (including on SIGTERM or crash) releases the grab.
+     */
+    if(ioctl(input_fd, EVIOCGRAB, (void *)1) < 0) {
+        fprintf(stderr, "[t10-input] EVIOCGRAB event0 failed: %s\n", strerror(errno));
     }
     printf("[t10-input] /dev/input/event0 opened\n");
     return true;

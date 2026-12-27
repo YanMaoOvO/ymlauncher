@@ -1,27 +1,9 @@
 #!/bin/sh
-# Start the port in foreground-debug mode, detached from adb, logging to a file.
-BASE=/mnt/app/lvgl-port
-PIDFILE="$BASE/run.pid"
-
-if [ -f "$PIDFILE" ]; then
-    oldpid=$(cat "$PIDFILE" 2>/dev/null)
-    if [ -n "$oldpid" ] && [ -d "/proc/$oldpid" ]; then
-        kill "$oldpid" 2>/dev/null
-        sleep 1
-    fi
-fi
-
-cd "$BASE" || exit 1
-: > "$BASE/log/run.log"
-export LD_LIBRARY_PATH="$BASE/lib"
-setsid "$BASE/bin/demo" -d "$@" >> "$BASE/log/run.log" 2>&1 < /dev/null &
-newpid=$!
-echo "$newpid" > "$PIDFILE"
-sleep 1
-if [ -d "/proc/$newpid" ]; then
-    echo "started pid=$newpid"
-else
-    echo "demo failed to stay running; log follows:"
-    cat "$BASE/log/run.log"
-    exit 1
-fi
+# Compatibility shim.  The old version killed robotd/robot_run and started
+# demo directly; that is intentionally retired.  The only supported managed
+# launch path is bin/ymd, which is installed by the autostart setup.
+echo "run-demo.sh is retired; this build uses the ymd boot supervisor."
+echo "Use: sh /mnt/app/lvgl-port/ctl.sh status"
+echo "     sh /mnt/app/lvgl-port/ctl.sh toggle"
+echo "     sh /mnt/app/lvgl-port/ctl.sh stop"
+exit 0
