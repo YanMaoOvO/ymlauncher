@@ -1,6 +1,6 @@
 # T10 原版 rootfs 下的开机自启、ADB 与 T 键切换
 
-本文记录最终实机版本 `ymd 1.3`。目标机为阿尔法蛋 T10（V833 / sun8iw21，
+本文记录最终实机版本 `ymd 1.4`（按用户最终要求：**开机先进入并保持原厂程序，第一次按 T 才进入 Launcher**）。目标机为阿尔法蛋 T10（V833 / sun8iw21，
 Tina Linux 4.9，armv7 hard-float musl），**rootfs 不写入、不重打包、不替换厂商库或
 `robot_run`**。
 
@@ -34,8 +34,8 @@ done
 | 路径 | 作用 |
 |---|---|
 | `/mnt/app/run_before.sh` | 原厂 `robotd` 调用的入口。仅检查使能标记，后台启动 `bin/ymd`，立刻返回 0；不阻塞原厂启动链。 |
-| `/mnt/app/lvgl-port/autostart.enabled` | 使能标记；删除它或移走 `run_before.sh` 即可阻止下次开机自启。 |
-| `/mnt/app/lvgl-port/bin/ymd` | 约 20 KB 的原生 ARM 监督程序（`ymd 1.3`）。 |
+| `/mnt/app/lvgl-port/autostart.enabled` | 使能标记；删除它或移走 `run_before.sh` 即可阻止下次开机启动监督程序。 |
+| `/mnt/app/lvgl-port/bin/ymd` | 约 20 KB 的原生 ARM 监督程序（`ymd 1.4`）。 |
 | `/mnt/app/lvgl-port/bin/demo` | LVGL 8.2 Launcher；已删除旧版 `killall robotd/robot_run`、读 event2、直接 reboot 等 Q3 行为。 |
 | `/mnt/app/lvgl-port/ctl.sh` | `status` / `toggle` / `stop` 辅助脚本。 |
 | `/mnt/app/lvgl-port/log/{ymd,launcher,usb-mode}.log` | 监督/启动/厂商 USB 模式切换日志。 |
@@ -52,7 +52,7 @@ done
 - 不能看到 `adbd`+`CONFIGURED` 就立即冻结 `robot_run`——会冻结在半初始化状态，原厂
   触摸/ADB 都可能异常。
 
-最终 `ymd 1.3` 的时序：
+最终 `ymd 1.4` 的时序：
 
 1. `run_before.sh` 后台启动 ymd；原厂继续启动 `robot_run`、`daemond`、ADB、USB 助手。
 2. ymd 独占打开并 `EVIOCGRAB` `/dev/input/event2`；只观察，不写 USB、不触碰原厂。
@@ -63,10 +63,8 @@ done
      `/mnt/app/firmware/tools/set_usb_mode adb_on`。该脚本解绑 UVC、只保留
      `ffs.adb`，复用已存在的原厂 adbd，重新连接主机；
    - ~17.52s：内核显示 ADB gadget 重新 `CONFIGURED`；ymd 再稳定观察 6s；
-   - 内核 uptime 约 25.5s：保存原厂 framebuffer、`SIGSTOP robot_run`、启动
-     `bin/demo -d --managed`。主机在约 23s 时已稳定看到 ADB。
-4. ADB-only 状态保持。`demo` 在 managed 模式打开 `event1` 并 grab，touch `event0` 也
-   grab；自动 `mem` 深睡被禁用，屏幕熄灭只走电源键的 LCD close，不挂 CPU/USB。
+   - ADB-only 稳定后：写日志 `boot default is STOCK`，**不保存快照、不 SIGSTOP、不启动 demo**。原厂 `robot_run` 继续在前台正常运行，原厂触摸正常；ymd 以 STOCK 状态常驻并继续持有 event2 等第一次 T。
+4. 第一次 T（或 SIGUSR1）：才执行下面的 STOCK→LAUNCHER 状态机。`demo` 进入 managed 模式后打开 `event1` 并 grab，touch `event0` 也 grab；自动 `mem` 深睡被禁用，屏幕熄灭只走电源键的 LCD close，不挂 CPU/USB。再按 T 恢复原厂后这些 fd/grab 全部释放。
 5. 用 `set_usb_mode adb_on` 而不是 `adbd` init 脚本，保留原厂 USB gadget 的
    `20220923` 序列号和正常主机识别。
 
@@ -80,7 +78,8 @@ selecting vendor ADB-only USB mode via /mnt/app/firmware/tools/set_usb_mode adb_
 vendor USB helper returned 0
 ADB-only gadget configured, adbd pid=1412; holding 6s for host enumeration
 ADB-only gadget stable for 6s; host ADB should now be usable
-launcher started pid=1540; stock robot_run pid=1288 remains frozen
+boot default is STOCK; original UI stays foreground, press T for Launcher
+ADB daemon is running: pid=1410
 ```
 
 主机 `adb devices -l` 冷启动后自动出现 `20220923 device`，无需再手点隐藏设置。
@@ -103,8 +102,7 @@ launcher started pid=1540; stock robot_run pid=1288 remains frozen
 - **SIGTERM** 给 ymd：若在 Launcher 先恢复原厂，再解除看门狗、释放 event2、写
   state=stopped 后正常退出。`ctl.sh stop` 走此路径。
 
-切换后原厂触摸正常：实机用户冷启动后按两次 T，回原厂轻触正常、再按 T 回 Launcher
-正常；日志记录了对应的 T 事件和 `resumed`/`launcher started`。
+v1.3 阶段已由用户实测真实 T 键往返及原厂触摸正常。改成 v1.4 的默认 stock 只改了启动末尾是否主动调用 `enter_launcher()`；最终冷启动后用 `ctl.sh toggle`（和 T 相同的 SIGUSR1 状态机）验证了 stock→launcher→stock，日志记录了 `launcher started` 与 `resumed`；最终停在 stock，`demo` 不存在，原厂 `robot_run` 为 S。
 
 ## 5. 故障安全
 
@@ -114,7 +112,7 @@ launcher started pid=1540; stock robot_run pid=1288 remains frozen
 2. Launcher 自身崩溃/被 SIGKILL：父 ymd `waitpid` 发现非正常退出，同样恢复原厂画面和
    进程并停在 stock；不会无限拉起崩溃 UI。
 3. 开机若 45s 内等不到稳定的原厂 USB 阶段：只记录超时并保持原厂可见，不冻结。
-4. ADB 掉线监控：进入 Launcher 后 ymd 每秒看 adbd/gadget；缺失超过宽限则再调用厂商
+4. ADB 掉线监控：ymd 常驻期间每秒看 adbd/gadget；缺失超过宽限则再调用厂商
    `set_usb_mode adb_on` 恢复，不触发重启。
 5. 已做破坏性恢复测试：正常退出 demo、SIGKILL demo、SIGKILL ymd 父进程，三者最终
    `robot_run` 均回到 S 运行态，framebuffer 与冻结前 SHA256 完全一致；T 键真实用户
@@ -125,7 +123,7 @@ launcher started pid=1540; stock robot_run pid=1288 remains frozen
 完整发布包解压后，Windows 侧（默认 ADB 路径见脚本参数）：
 
 ```powershell
-# 安装/更新并启用开机自启（下次重启生效，不刷写 rootfs）
+# 安装/更新并启用开机监督入口（下次重启生效，先原厂，T 可进 Launcher；不刷写 rootfs）
 powershell -ExecutionPolicy Bypass -File .\host\deploy.ps1
 
 # 仅更新程序，不启用开机钩子

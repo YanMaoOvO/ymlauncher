@@ -12,10 +12,11 @@
 - **防撕裂**：双 framebuffer 整帧翻页。LVGL 只绘制到离屏 back，一帧最后一次 flush 才 `FBIOPAN_DISPLAY`，下一帧交换前后台；慢滑/快滑实机确认无撕裂。
 - **触摸**：`/dev/input/event0`（`hyn_ts`），映射为 `逻辑X=raw_y，逻辑Y=raw_x`。managed 模式独占 grab，切换回原厂时由退出自动释放，不把 Launcher 的触摸回放给原厂。
 - **主界面**：960×240 两行三列磁贴，状态栏显示时间、电量、电压。`Stock Firmware` 磁贴交给 ymd 恢复原厂，不重启。
-- **开机自启（2026-12-27 完成）**：使用当前**原版 rootfs** 的 `/etc/init.d/robotd` 本来就有的 `/mnt/app/run_before.sh` 调用点；只新增可写 `/mnt/app` 下的脚本和 `ymd 1.3`，不改 rootfs、不替换厂商库或 `robot_run`。不再沿用 Q3 改版 rootfs 的 `startup.sh` 路线。
-- **ADB 自动可用（完成）**：原厂冷启动会在约 14–15 秒从短暂 ADB 切到 UVC 摄像头。ymd 等原厂 UVC 稳定后调用原厂 `/mnt/app/firmware/tools/set_usb_mode adb_on` 切回 ADB-only，等 6 秒稳定后才接管；冷启动后主机 ADB 自动出现，无需再手点隐藏设置。
+- **开机监督入口（2026-12-27 完成）**：使用当前**原版 rootfs** 的 `/etc/init.d/robotd` 本来就有的 `/mnt/app/run_before.sh` 调用点；只新增可写 `/mnt/app` 下的脚本和 `ymd 1.4`，不改 rootfs、不替换厂商库或 `robot_run`。不再沿用 Q3 改版 rootfs 的 `startup.sh` 路线。
+- **启动先进并保持原厂（最终要求）**：ADB-only 稳定后 ymd 记录 `boot default is STOCK`，不冻结 `robot_run`、不启动 demo；原厂程序/触摸正常运行。ymd 常驻 STOCK、独占 T 键并看护 ADB，第一次按 T 才进入 Launcher。
+- **ADB 自动可用（完成）**：原厂冷启动会在约 14–15 秒从短暂 ADB 切到 UVC 摄像头。ymd 等原厂 UVC 稳定后调用原厂 `/mnt/app/firmware/tools/set_usb_mode adb_on` 切回 ADB-only，等 6 秒稳定；冷启动后主机 ADB 自动出现，无需再手点隐藏设置。
 - **T 键切换（完成）**：`/dev/input/event2` 由 ymd 独占，实测 T 为 `EV_KEY code=217`。Launcher 活跃时原厂 `robot_run` 被 SIGSTOP、完整 framebuffer 已保存；按 T（或点 `Stock Firmware`）恢复原厂画面并 SIGCONT，再按 T 重新冻结原厂并切回 Launcher。用户实机确认往返与原厂触摸均正常。
-- **ADB 常驻**：managed 模式不进入 Q3 的 `mem` 深睡；只保留电源键的 LCD 灭/亮。超过原 60 秒睡眠阈值后主机 ADB 仍在线。
+- **ADB 常驻**：managed Launcher 不进入 Q3 的 `mem` 深睡；只保留电源键的 LCD 灭/亮。Launcher 在前台超过 128 秒时主机 ADB 仍在线；v1.4 默认原厂冷启动后超过原 60 秒阈值 ADB 仍在线，ymd 常驻监控 adbd/gadget。
 - **故障安全**：独立看门狗经 pipe 感知 ymd 意外死亡，恢复落盘快照并 SIGCONT 原厂；已实测 SIGTERM/SIGKILL demo、SIGKILL ymd 后均恢复原厂，快照前后 framebuffer SHA256 一致。
 - **可持久停用/回滚**：`restore-stock.ps1` 停止 ymd、恢复原厂并移走开机钩子；不刷机。完整恢复原厂 UVC 启动方式再正常重启一次。
 
@@ -84,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\host\toggle.ps1 -Adb 'D:\path\to\adb.
 
 ## 验证摘要与边界
 
-最终 `ymd 1.3` 已实机验证：原厂冷启动→自动切换 ADB→约 25 秒时进入 Launcher；ADB 与 Launcher 在超过 128 秒（越 60 秒旧深睡阈值）后仍在线；真实 T 键往返多次、原厂触摸正常；SIGUSR1 往返、SIGTERM/SIGKILL demo、SIGKILL ymd 看门狗恢复；`deploy.ps1` 安装→`restore-stock.ps1` 停用→`deploy.ps1` 重装→冷启动均通过。详见 [docs/AUTOSTART_T10.md](docs/AUTOSTART_T10.md)。
+最终 `ymd 1.4` 已实机冷启动验证：原厂启动→自动切回 ADB→保持原厂界面，`state=stock`、`robot_run=S`、无 demo；首次 `toggle`（与 T 相同的 SIGUSR1 状态机）进入 Launcher，再次返回 stock；最终停在默认原厂。v1.3 阶段已验证真实 T 键多次往返、原厂触摸正常、Launcher 前台超过 128 秒 ADB 仍在线，以及 SIGTERM/SIGKILL demo、SIGKILL ymd 看门狗恢复。`deploy.ps1` 安装→`restore-stock.ps1` 停用→`deploy.ps1` 重装→冷启动也均通过。详见 [docs/AUTOSTART_T10.md](docs/AUTOSTART_T10.md)。
 
 较早移植阶段已验证：GCC 6.4.1 重建、960×240 显示、物理触摸滑动/点击进入子页面、Flappy Bird 可玩到 Game Over、双缓冲无撕裂。
 

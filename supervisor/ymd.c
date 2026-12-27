@@ -43,7 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define YMD_VERSION "1.3"
+#define YMD_VERSION "1.4"
 #define BASE "/mnt/app/lvgl-port"
 #define DEMO_EXE BASE "/bin/demo"
 #define FB_DEV "/dev/fb0"
@@ -1122,7 +1122,10 @@ int main(int argc, char **argv)
             adb_fallback_after_ms = now_ms() + 5000;
             for(i = 0; i < 10 && !stop_requested; i++) sleep_ms(100);
             while(event_fd >= 0 && read(event_fd, &(struct input_event){0}, sizeof(struct input_event)) > 0) { }
-            if(!stop_requested) (void)enter_launcher();
+            /* Boot preference (user request 2026-12-27): show the original
+             * program first.  ymd stays resident in STOCK mode with ADB ready
+             * and event2 grabbed; the first T press switches to the Launcher. */
+            log_msg("boot default is STOCK; original UI stays foreground, press T for Launcher");
         } else {
             adb_fallback_after_ms = now_ms() + 5000;
         }

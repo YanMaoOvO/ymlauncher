@@ -5,7 +5,7 @@ shared-folder handoff.  The target rootfs is never written.
 The supervisor uses the ORIGINAL /etc/init.d/robotd's existing call to
 /mnt/app/run_before.sh.  On the next boot it lets the stock boot chain finish
 its UVC setup, asks the vendor's own set_usb_mode helper to select ADB-only,
-waits for stability, then shows the LVGL Launcher.  T on /dev/input/event2
+waits for stability, then keeps the stock UI in front.  T on /dev/input/event2
 switches between the Launcher and the frozen/resumed stock robot_run.
 #>
 [CmdletBinding()]
@@ -87,7 +87,7 @@ Write-Host '[5/5] Verify'
 & $Adb -s $Target shell "$DeviceDir/ctl.sh status | sed -n '1,4p'"
 if ($Reboot) {
     & $Adb -s $Target reboot
-    Write-Host 'Reboot requested. Cold boot keeps the stock UI for about 20 seconds, then ADB-only mode is selected and LVGL Launcher appears.'
+    Write-Host 'Reboot requested. Cold boot keeps the stock UI in front throughout, selects ADB-only automatically, and the first T press enters LVGL Launcher.'
 } else {
     Write-Host 'Installed. Reboot the pen to activate the boot entry; current stock UI was left running.'
     Write-Host 'Persistent rollback: powershell -ExecutionPolicy Bypass -File .\host\restore-stock.ps1'
