@@ -10,9 +10,13 @@
  *   LAUNCHER robot_run is SIGSTOPped, framebuffer snapshot is stored, the
  *            LVGL demo is running in the foreground
  *
- * T key: /dev/input/event2, grabbed exclusively by ymd.  SIGUSR1 to ymd is an
- * equivalent maintenance toggle for remote tests.  SIGTERM asks ymd to
- * restore the stock UI and exit.
+ * T key: /dev/input/event2, grabbed exclusively by ymd.
+ *   STOCK -> LAUNCHER : five accepted T presses within 3 seconds
+ *   LAUNCHER -> STOCK : one T press (or the Stock Firmware tile)
+ * This local hand-over does NOT depend on USB or ADB being available.
+ * ADB bring-up runs independently in the background only while the cable is
+ * connected.  SIGUSR1 is a remote maintenance toggle for tests; SIGTERM asks
+ * ymd to restore the stock UI and exit.
  *
  * A small watchdog is connected to the parent through a pipe.  If ymd dies
  * unexpectedly, the kernel closes the write end; the watchdog kills a
@@ -43,7 +47,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define YMD_VERSION "1.4"
+#define YMD_VERSION "1.6"
 #define BASE "/mnt/app/lvgl-port"
 #define DEMO_EXE BASE "/bin/demo"
 #define FB_DEV "/dev/fb0"
@@ -63,6 +67,15 @@
 #define USB_MODE_LOG LOG_DIR "/usb-mode.log"
 #define SET_USB_MODE "/mnt/app/firmware/tools/set_usb_mode"
 #define GADGET_DIR "/sys/kernel/config/usb_gadget/g1"
+#define USB_ONLINE "/sys/class/power_supply/usb/online"
+#define T_GESTURE_COUNT 5
+#define T_GESTURE_WINDOW_MS 3000LL
+/* Mode-change guard: drop release/bounce residue after leaving/entering UI. */
+#define T_DEBOUNCE_MS 300LL
+/* Fast multi-tap debounce: measured genuine taps can be only ~130ms apart;
+ * contact duplicates were 0..33ms apart. 80ms keeps all five real taps. */
+#define T_TAP_DEBOUNCE_MS 80LL
+#define LOCAL_READY_STABLE_MS 3000LL
 #define MAX_FB_BYTES (8u * 1024u * 1024u)
 #define SNAP_MAGIC 0x594d4431u /* YMD1 */
 #define SNAP_VERSION 1u
@@ -87,6 +100,13 @@ enum ymd_mode {
     MODE_LAUNCHER = 1
 };
 
+enum gadget_mode {
+    GADGET_WAIT = 0,
+    GADGET_UVC,
+    GADGET_ADB,
+    GADGET_OTHER
+};
+
 static volatile sig_atomic_t stop_requested = 0;
 static volatile sig_atomic_t toggle_requested = 0;
 static volatile sig_atomic_t child_changed = 0;
@@ -101,10 +121,19 @@ static enum ymd_mode current_mode = MODE_STOCK;
 static uint8_t *snapshot = NULL;
 static SnapHeader snapshot_header;
 static long long input_guard_until_ms = 0;
-static long long last_adb_check_ms = 0;
-static long long last_adb_attempt_ms = 0;
-static long long adb_fallback_after_ms = 0;
-static int adb_was_present = -1;
+static long long adb_last_service_ms = 0;
+static long long adb_last_switch_ms = 0;
+static long long adb_mode_since_ms = 0;
+static long long adb_adb_stable_since_ms = 0;
+static long long adb_uvc_stable_since_ms = 0;
+static enum gadget_mode adb_last_mode = GADGET_WAIT;
+static int adb_cable_last = -1;
+static int adb_ready_reported = 0;
+
+static long long t_first_press_ms = 0;
+static int t_press_count = 0;
+static int stock_local_ready = 0;
+static long long stock_local_ready_since_ms = 0;
 
 static long long now_ms(void)
 {
@@ -223,13 +252,6 @@ static int read_text_trim(const char *path, char *buf, size_t bufsize)
     }
     return 0;
 }
-
-enum gadget_mode {
-    GADGET_WAIT = 0,
-    GADGET_UVC,
-    GADGET_ADB,
-    GADGET_OTHER
-};
 
 /*
  * Stock cold boot first brings up a UVC gadget (robot_run's camera mode), with
@@ -598,140 +620,125 @@ static int select_vendor_adb_mode(void)
     return rc == 0 ? 0 : -1;
 }
 
-static void ensure_adb(long long now)
+static int usb_cable_online(void)
+{
+    char value[32];
+    if(read_text_trim(USB_ONLINE, value, sizeof(value)) < 0) return 1;
+    return value[0] == '1';
+}
+
+/*
+ * Local readiness is intentionally about the stock process being initialized,
+ * NOT about USB.  S99usb is spawned by robot_run as its hardware init helper;
+ * after seeing both it and robot_run for three seconds, local touch/display
+ * setup is complete and a T gesture may safely freeze robot_run even on
+ * battery with no cable attached.
+ */
+static void service_local_ready(long long now)
+{
+    pid_t robot = find_robot_pid();
+    pid_t usb = find_pid_by("S99usb", NULL);
+    if(stock_local_ready) return;
+    if(robot > 1 && usb > 1) {
+        if(stock_local_ready_since_ms == 0) {
+            stock_local_ready_since_ms = now;
+            log_msg("stock local init: robot_run pid=%d and USB helper pid=%d present; holding 3s",
+                    (int)robot, (int)usb);
+        } else if(now - stock_local_ready_since_ms >= LOCAL_READY_STABLE_MS) {
+            stock_local_ready = 1;
+            log_msg("stock local init stable for 3s; T gesture enabled (USB cable=%s)",
+                    usb_cable_online() ? "connected" : "disconnected");
+        }
+    } else {
+        stock_local_ready_since_ms = 0;
+    }
+}
+
+/*
+ * Non-blocking USB/ADB maintenance.  It never gates local Launcher entry.
+ *
+ * Cable present:
+ *   wait until stock UVC gadget is configured and stable 2s
+ *   -> vendor set_usb_mode adb_on
+ *   -> observe ADB-only gadget stable 3s
+ * Cable absent:
+ *   do nothing at all; stock power management and local T switching continue.
+ */
+static void service_adb(long long now)
 {
     pid_t adb;
     enum gadget_mode mode;
-    if(now - last_adb_check_ms < 1000) return;
-    last_adb_check_ms = now;
+    int online;
+
+    if(now - adb_last_service_ms < 100) return;
+    adb_last_service_ms = now;
+    online = usb_cable_online();
+    if(online != adb_cable_last) {
+        adb_cable_last = online;
+        adb_mode_since_ms = now;
+        adb_last_mode = GADGET_WAIT;
+        adb_adb_stable_since_ms = 0;
+        adb_uvc_stable_since_ms = 0;
+        adb_ready_reported = 0;
+        if(online)
+            log_msg("USB cable connected; automatic ADB bring-up active (Launcher T gesture remains local)");
+        else
+            log_msg("USB cable disconnected; ADB bring-up deferred, local T gesture still enabled");
+    }
+    if(!online) return;
+
     adb = find_pid_by("adbd", NULL);
     mode = get_gadget_mode();
-    if(adb > 1 && mode == GADGET_ADB) {
-        if(adb_was_present != 1) {
-            log_msg("ADB daemon is running: pid=%d", (int)adb);
-            adb_was_present = 1;
+    if(mode != adb_last_mode) {
+        log_msg("gadget mode: %s -> %s (adbd=%d, cable=online)",
+                gadget_mode_name(adb_last_mode), gadget_mode_name(mode), (int)adb);
+        adb_last_mode = mode;
+        adb_mode_since_ms = now;
+        if(mode != GADGET_ADB) {
+            adb_adb_stable_since_ms = 0;
+            adb_ready_reported = 0;
+        }
+        if(mode != GADGET_UVC) adb_uvc_stable_since_ms = 0;
+    }
+
+    if(mode == GADGET_ADB && adb > 1) {
+        adb_uvc_stable_since_ms = 0;
+        if(adb_adb_stable_since_ms == 0) {
+            adb_adb_stable_since_ms = now;
+            log_msg("ADB-only gadget configured, adbd pid=%d; holding 3s for host enumeration", (int)adb);
+        } else if(now - adb_adb_stable_since_ms >= 3000 && !adb_ready_reported) {
+            adb_ready_reported = 1;
+            log_msg("ADB ready: ADB-only gadget stable for 3s");
         }
         return;
     }
-    if(now < adb_fallback_after_ms) return;
-    if(adb_was_present != 0) log_msg("ADB is not ready (adbd=%d gadget=%s); vendor helper will restore it",
-                                     (int)adb, gadget_mode_name(mode));
-    adb_was_present = 0;
-    if(last_adb_attempt_ms != 0 && now - last_adb_attempt_ms < 5000) return;
-    last_adb_attempt_ms = now;
-    (void)select_vendor_adb_mode();
-}
 
-enum stock_ready_result {
-    STOCK_WAIT_TIMEOUT = -1,
-    STOCK_READY_ADB = 0,
-    STOCK_NEEDS_USB_SWITCH = 1
-};
-
-static int wait_for_stock_ready(void)
-{
-    long long deadline = now_ms() + 45000;
-    long long stable_uvc_since = 0;
-    long long stable_adb_since = 0;
-    bool saw_robot = false;
-    bool saw_adb = false;
-    bool saw_usb = false;
-    enum gadget_mode last_mode = GADGET_WAIT;
-    log_msg("waiting for stock robot_run to finish its USB setup (no early adbd/configfs writes)");
-    while(!stop_requested && now_ms() < deadline) {
-        pid_t robot = find_robot_pid();
-        pid_t adb = find_pid_by("adbd", NULL);
-        pid_t usb = find_pid_by("S99usb", NULL);
-        enum gadget_mode mode = get_gadget_mode();
-        long long now = now_ms();
-        if(mode != last_mode) {
-            log_msg("gadget mode: %s -> %s (robot=%d adbd=%d usb_helper=%d)",
-                    gadget_mode_name(last_mode), gadget_mode_name(mode),
-                    (int)robot, (int)adb, (int)usb);
-            last_mode = mode;
-        }
-        if(!saw_robot && robot > 1) {
-            saw_robot = true;
-            log_msg("stock robot_run pid=%d state=%c", (int)robot, proc_state(robot));
-        }
-        if(!saw_adb && adb > 1) {
-            saw_adb = true;
-            log_msg("stock adbd present pid=%d", (int)adb);
-        }
-        if(!saw_usb && usb > 1) {
-            saw_usb = true;
-            log_msg("stock USB helper present pid=%d", (int)usb);
-        }
-
-        if(robot > 1 && usb > 1 && mode == GADGET_UVC) {
-            if(stable_uvc_since == 0) {
-                stable_uvc_since = now;
-                log_msg("stock is in UVC mode; holding 2s for robot_run to finish USB setup");
-            } else if(now - stable_uvc_since >= 2000) {
-                log_msg("stock UVC phase is complete; safe to select ADB mode");
-                return STOCK_NEEDS_USB_SWITCH;
-            }
-        } else {
-            stable_uvc_since = 0;
-        }
-
-        if(robot > 1 && adb > 1 && mode == GADGET_ADB) {
-            if(stable_adb_since == 0) {
-                stable_adb_since = now;
-                log_msg("gadget already ADB-only; holding 3s stability window");
-            } else if(now - stable_adb_since >= 3000) {
-                log_msg("ADB-only gadget stable for 3s; ready to hand over");
-                return STOCK_READY_ADB;
-            }
-        } else {
-            stable_adb_since = 0;
-        }
-        sleep_ms(100);
-    }
-    if(stop_requested) return STOCK_WAIT_TIMEOUT;
-    log_msg("boot wait timeout: robot=%d adbd=%d usb_helper=%d gadget=%s; keeping stock visible",
-            (int)find_robot_pid(), (int)find_pid_by("adbd", NULL),
-            (int)find_pid_by("S99usb", NULL), gadget_mode_name(get_gadget_mode()));
-    return STOCK_WAIT_TIMEOUT;
-}
-
-static int wait_for_adb_after_switch(void)
-{
-    long long deadline = now_ms() + 15000;
-    long long stable_since = 0;
-    log_msg("waiting for vendor-selected ADB-only gadget to enumerate and stabilize");
-    while(!stop_requested && now_ms() < deadline) {
-        enum gadget_mode mode = get_gadget_mode();
-        pid_t adb = find_pid_by("adbd", NULL);
-        long long now = now_ms();
-        if(mode == GADGET_ADB && adb > 1) {
-            if(stable_since == 0) {
-                stable_since = now;
-                log_msg("ADB-only gadget configured, adbd pid=%d; holding 6s for host enumeration", (int)adb);
-            } else if(now - stable_since >= 6000) {
-                log_msg("ADB-only gadget stable for 6s; host ADB should now be usable");
-                return 0;
-            }
-        } else {
-            stable_since = 0;
-        }
-        sleep_ms(100);
-    }
-    log_msg("ADB switch wait failed: gadget=%s adbd=%d",
-            gadget_mode_name(get_gadget_mode()), (int)find_pid_by("adbd", NULL));
-    return -1;
-}
-
-static int prepare_adb_for_launcher(void)
-{
-    enum gadget_mode mode = get_gadget_mode();
-    if(mode == GADGET_ADB && find_pid_by("adbd", NULL) > 1) return 0;
     if(mode == GADGET_UVC) {
-        if(select_vendor_adb_mode() < 0) return -1;
-        return wait_for_adb_after_switch();
+        adb_adb_stable_since_ms = 0;
+        adb_ready_reported = 0;
+        if(adb_uvc_stable_since_ms == 0) {
+            adb_uvc_stable_since_ms = now;
+            log_msg("stock UVC gadget active; holding 2s before vendor ADB switch");
+        } else if(now - adb_uvc_stable_since_ms >= 2000 &&
+                  (adb_last_switch_ms == 0 || now - adb_last_switch_ms >= 8000)) {
+            log_msg("stock UVC phase stable for 2s; selecting ADB-only mode");
+            adb_last_switch_ms = now;
+            (void)select_vendor_adb_mode();
+        }
+        return;
     }
-    log_msg("cannot select ADB: gadget in unexpected mode %s", gadget_mode_name(mode));
-    return -1;
+
+    /* Unconfigured/transitional/mixed gadget while cable is online. */
+    adb_adb_stable_since_ms = 0;
+    adb_uvc_stable_since_ms = 0;
+    adb_ready_reported = 0;
+    if(stock_local_ready && now - adb_mode_since_ms >= 3000 &&
+       (adb_last_switch_ms == 0 || now - adb_last_switch_ms >= 8000)) {
+        log_msg("gadget %s while cable online; invoking vendor ADB helper fallback",
+                gadget_mode_name(mode));
+        adb_last_switch_ms = now;
+        (void)select_vendor_adb_mode();
+    }
 }
 
 static void child_reset_signals(void)
@@ -793,15 +800,12 @@ static int enter_launcher(void)
         log_msg("cannot start launcher: stock robot_run not found");
         return -1;
     }
-    if(find_pid_by("adbd", NULL) <= 1) {
-        log_msg("cannot start launcher: ADB daemon not ready; keeping stock visible");
+    if(!stock_local_ready) {
+        log_msg("T gesture reached 5/5 but stock local init is not stable yet; keeping stock visible");
         return -1;
     }
-    if(get_gadget_mode() != GADGET_ADB) {
-        log_msg("cannot start launcher: USB gadget is not in ADB-only mode (is %s); keeping stock visible",
-                gadget_mode_name(get_gadget_mode()));
-        return -1;
-    }
+    log_msg("entering launcher: local-only hand-over (USB cable=%s); ADB is independent",
+            usb_cable_online() ? "connected" : "disconnected");
     stock_pid = robot;
     if(write_pid_file(ROBOT_PID_FILE, robot) < 0) {
         log_msg("write robot pidfile failed: %s", strerror(errno));
@@ -1100,10 +1104,6 @@ int main(int argc, char **argv)
     write_pid_file(YMD_PID_FILE, getpid());
     write_state("starting");
     log_msg("ymd %s starting pid=%d", YMD_VERSION, (int)getpid());
-    /* Startup has its own ordered USB sequence below; maintenance watchdog
-     * must not race it. */
-    adb_fallback_after_ms = now_ms() + 60000;
-    if(find_pid_by("adbd", NULL) > 1 && get_gadget_mode() == GADGET_ADB) adb_was_present = 1;
     if(start_watchdog() < 0) {
         log_msg("refusing takeover without watchdog");
         normal_shutdown();
@@ -1113,27 +1113,15 @@ int main(int argc, char **argv)
         log_msg("T-key device unavailable; keeping stock visible");
     } else {
         write_state("stock");
-        int ready = wait_for_stock_ready();
-        if(ready != STOCK_READY_ADB) {
-            if(prepare_adb_for_launcher() == 0) ready = STOCK_READY_ADB;
-        }
-        if(ready == STOCK_READY_ADB && !stop_requested) {
-            int i;
-            adb_fallback_after_ms = now_ms() + 5000;
-            for(i = 0; i < 10 && !stop_requested; i++) sleep_ms(100);
-            while(event_fd >= 0 && read(event_fd, &(struct input_event){0}, sizeof(struct input_event)) > 0) { }
-            /* Boot preference (user request 2026-12-27): show the original
-             * program first.  ymd stays resident in STOCK mode with ADB ready
-             * and event2 grabbed; the first T press switches to the Launcher. */
-            log_msg("boot default is STOCK; original UI stays foreground, press T for Launcher");
-        } else {
-            adb_fallback_after_ms = now_ms() + 5000;
-        }
-        if(current_mode == MODE_STOCK) write_state("stock");
+        /* Boot preference: original program first.  The event loop starts
+         * immediately and never waits for USB/ADB.  Stock local init and USB
+         * maintenance are serviced asynchronously below. */
+        log_msg("boot default is STOCK; original UI foreground; press T 5 times within 3s for Launcher");
     }
 
     while(!stop_requested) {
-        int key_toggle = 0;
+        int key_press = 0;
+        long long now;
         if(event_fd >= 0) {
             struct pollfd pfd;
             int pr;
@@ -1142,7 +1130,7 @@ int main(int argc, char **argv)
             pfd.revents = 0;
             pr = poll(&pfd, 1, 50);
             if(pr > 0) {
-                if(pfd.revents & POLLIN) key_toggle = consume_key_events();
+                if(pfd.revents & POLLIN) key_press = consume_key_events();
                 if(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
                     log_msg("event2 poll error/hup revents=0x%x; reopening", (unsigned)pfd.revents);
                     ioctl(event_fd, EVIOCGRAB, (void *)0);
@@ -1158,7 +1146,9 @@ int main(int argc, char **argv)
             if((now_ms() / 1000) % 2 == 0) (void)open_key_device();
         }
 
-        ensure_adb(now_ms());
+        now = now_ms();
+        service_local_ready(now);
+        service_adb(now);
 
         if(current_mode == MODE_LAUNCHER) {
             int status = 0;
@@ -1173,31 +1163,57 @@ int main(int argc, char **argv)
                 }
                 launcher_pid = -1;
                 leave_launcher("launcher exited");
-                input_guard_until_ms = now_ms() + 300;
+                input_guard_until_ms = now_ms() + T_DEBOUNCE_MS;
                 toggle_requested = 0;
-                key_toggle = 0;
+                key_press = 0;
+                t_press_count = 0;
+                t_first_press_ms = 0;
             } else if(w < 0 && errno != EINTR) {
                 log_msg("waitpid launcher failed: %s", strerror(errno));
             }
         }
 
-        if(toggle_requested || key_toggle) {
+        if(toggle_requested) {
             toggle_requested = 0;
-            if(key_toggle && now_ms() < input_guard_until_ms) {
-                log_msg("T key ignored during debounce window");
-            } else if(key_toggle) {
-                log_msg("T key toggle requested");
-                if(current_mode == MODE_LAUNCHER) {
-                    leave_launcher("T key");
-                } else {
-                    if(prepare_adb_for_launcher() == 0) (void)enter_launcher();
-                }
-                input_guard_until_ms = now_ms() + 300;
+            log_msg("SIGUSR1 maintenance toggle requested (remote override; physical T needs 5 taps in 3s)");
+            if(current_mode == MODE_LAUNCHER) {
+                leave_launcher("SIGUSR1");
             } else {
-                log_msg("SIGUSR1 maintenance toggle requested");
-                if(current_mode == MODE_LAUNCHER) leave_launcher("SIGUSR1");
-                else if(prepare_adb_for_launcher() == 0) (void)enter_launcher();
-                input_guard_until_ms = now_ms() + 300;
+                (void)enter_launcher();
+            }
+            input_guard_until_ms = now_ms() + T_DEBOUNCE_MS;
+            t_press_count = 0;
+            t_first_press_ms = 0;
+            key_press = 0;
+        }
+
+        if(key_press) {
+            now = now_ms();
+            if(now < input_guard_until_ms) {
+                log_msg("T key ignored during debounce window");
+            } else if(current_mode == MODE_LAUNCHER) {
+                log_msg("T key in Launcher: switching back to STOCK");
+                t_press_count = 0;
+                t_first_press_ms = 0;
+                input_guard_until_ms = now + T_DEBOUNCE_MS;
+                leave_launcher("T key");
+            } else {
+                input_guard_until_ms = now + T_TAP_DEBOUNCE_MS;
+                if(t_press_count == 0 || now - t_first_press_ms > T_GESTURE_WINDOW_MS) {
+                    t_first_press_ms = now;
+                    t_press_count = 1;
+                } else {
+                    t_press_count++;
+                }
+                if(t_press_count >= T_GESTURE_COUNT) {
+                    log_msg("T gesture recognized: 5 presses within 3s");
+                    t_press_count = 0;
+                    t_first_press_ms = 0;
+                    (void)enter_launcher();
+                } else {
+                    log_msg("T gesture: %d/%d (window %lldms)",
+                            t_press_count, T_GESTURE_COUNT, now - t_first_press_ms);
+                }
             }
         }
         child_changed = 0;

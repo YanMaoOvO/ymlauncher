@@ -1,5 +1,6 @@
-﻿# Maintenance toggle for testing/remote recovery. The physical T key does the
-# same thing through ymd's exclusive /dev/input/event2 grab.
+﻿# SIGUSR1 maintenance toggle for remote recovery/debug. This deliberately
+# bypasses the physical gesture: five T taps within 3s enter the Launcher,
+# one T tap inside the Launcher returns to STOCK.
 [CmdletBinding()]
 param(
     [string]$Adb = 'D:\cm\词典笔\adb1.0.41\adb.exe',

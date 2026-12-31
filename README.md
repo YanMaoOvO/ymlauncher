@@ -12,11 +12,12 @@
 - **防撕裂**：双 framebuffer 整帧翻页。LVGL 只绘制到离屏 back，一帧最后一次 flush 才 `FBIOPAN_DISPLAY`，下一帧交换前后台；慢滑/快滑实机确认无撕裂。
 - **触摸**：`/dev/input/event0`（`hyn_ts`），映射为 `逻辑X=raw_y，逻辑Y=raw_x`。managed 模式独占 grab，切换回原厂时由退出自动释放，不把 Launcher 的触摸回放给原厂。
 - **主界面**：960×240 两行三列磁贴，状态栏显示时间、电量、电压。`Stock Firmware` 磁贴交给 ymd 恢复原厂，不重启。
-- **开机监督入口（2026-12-27 完成）**：使用当前**原版 rootfs** 的 `/etc/init.d/robotd` 本来就有的 `/mnt/app/run_before.sh` 调用点；只新增可写 `/mnt/app` 下的脚本和 `ymd 1.4`，不改 rootfs、不替换厂商库或 `robot_run`。不再沿用 Q3 改版 rootfs 的 `startup.sh` 路线。
-- **启动先进并保持原厂（最终要求）**：ADB-only 稳定后 ymd 记录 `boot default is STOCK`，不冻结 `robot_run`、不启动 demo；原厂程序/触摸正常运行。ymd 常驻 STOCK、独占 T 键并看护 ADB，第一次按 T 才进入 Launcher。
-- **ADB 自动可用（完成）**：原厂冷启动会在约 14–15 秒从短暂 ADB 切到 UVC 摄像头。ymd 等原厂 UVC 稳定后调用原厂 `/mnt/app/firmware/tools/set_usb_mode adb_on` 切回 ADB-only，等 6 秒稳定；冷启动后主机 ADB 自动出现，无需再手点隐藏设置。
-- **T 键切换（完成）**：`/dev/input/event2` 由 ymd 独占，实测 T 为 `EV_KEY code=217`。Launcher 活跃时原厂 `robot_run` 被 SIGSTOP、完整 framebuffer 已保存；按 T（或点 `Stock Firmware`）恢复原厂画面并 SIGCONT，再按 T 重新冻结原厂并切回 Launcher。用户实机确认往返与原厂触摸均正常。
-- **ADB 常驻**：managed Launcher 不进入 Q3 的 `mem` 深睡；只保留电源键的 LCD 灭/亮。Launcher 在前台超过 128 秒时主机 ADB 仍在线；v1.4 默认原厂冷启动后超过原 60 秒阈值 ADB 仍在线，ymd 常驻监控 adbd/gadget。
+- **开机监督入口**：使用当前**原版 rootfs** 的 `/etc/init.d/robotd` 本来就有的 `/mnt/app/run_before.sh` 调用点；只新增可写 `/mnt/app` 下的脚本和 `ymd 1.6`，不改 rootfs、不替换厂商库或 `robot_run`。不再沿用 Q3 改版 rootfs 的 `startup.sh` 路线。
+- **启动先保持原厂**：ymd 不冻结 `robot_run`、不启动 demo；原厂程序/触摸正常运行。ymd 常驻 STOCK、独占 T 键并在后台异步看护 USB/ADB。
+- **手势进入 Launcher（3秒内5下T）**：STOCK 下仅计数被接受的 T 下降沿，快速连按去抖 80ms，第 5 下使首按起 ≤3000ms 才进入；1–4 下不改变界面。Launcher 内按 1 下 T 或点 `Stock Firmware` 立即回原厂。实测真实快速按压间隔约120–244ms，旧300ms会把每两下吃掉一下，v1.6 已修正。
+- **完全离线可切换（关键修复）**：主循环启动即处理 event2，不等待 USB；本地就绪只看原厂 robot_run + S99usb 连续存在3秒，`enter_launcher()` 不再要求 adbd/gadget。v1.6 在**拔线**以及**不插线彻底重启**后均实测 4下不进、第5下进、1下回，全程无 ADB。原 v1.4 的同步门控已删除。
+- **有线时自动 ADB**：后台 `service_adb()` 只在 `/sys/class/power_supply/usb/online=1` 工作；原厂冷启动短暂 ADB→UVC，UVC 稳定2s后调用原厂 `/mnt/app/firmware/tools/set_usb_mode adb_on` 切回 ADB-only，稳定3s记录 ready。v1.6 有线冷启动自动出现 ADB；离线冷启动后插回线也会自动恢复；拔线时不跑厂商 USB 助手、不阻塞本地切换。
+- **ADB 常驻**：managed Launcher 不进入 Q3 的 `mem` 深睡；只保留电源键的 LCD 灭/亮。Launcher 在前台超过 128 秒时主机 ADB 仍在线；v1.6 默认原厂与插回后有线上均正常。
 - **故障安全**：独立看门狗经 pipe 感知 ymd 意外死亡，恢复落盘快照并 SIGCONT 原厂；已实测 SIGTERM/SIGKILL demo、SIGKILL ymd 后均恢复原厂，快照前后 framebuffer SHA256 一致。
 - **可持久停用/回滚**：`restore-stock.ps1` 停止 ymd、恢复原厂并移走开机钩子；不刷机。完整恢复原厂 UVC 启动方式再正常重启一次。
 
@@ -35,7 +36,7 @@ device/ctl.sh            设备端 status/toggle/stop 控制
 device/run-demo.sh       已退役的旧启动脚本（保留安全提示）
 host/deploy.ps1          Windows：显式 adb 部署并启用 ymd 自启
 host/restore-stock.ps1   Windows：立即停用自启、停止 ymd、恢复原厂
-host/toggle.ps1          远程 SIGUSR1 维护切换（同 T 状态机）
+host/toggle.ps1          远程 SIGUSR1 维护切换（绕过物理五连按手势）
 lvgl/ lv_drivers/ ...    原项目自带的 LVGL 8.2 与应用源码
 lib/                     本地交叉编译用运行库
 res/                     字体、图片资源
@@ -74,18 +75,18 @@ powershell -ExecutionPolicy Bypass -File .\host\deploy.ps1 `
 # 立即停用自启并恢复原厂（默认不重启；加 -Reboot 可重启并恢复原厂 UVC）
 powershell -ExecutionPolicy Bypass -File .\host\restore-stock.ps1 -Adb 'D:\path\to\adb.exe'
 
-# 与物理 T 等价的远程维护 toggle
+# 远程维护 SIGUSR1 toggle（故意绕过物理五连按；正常用物理 T）
 powershell -ExecutionPolicy Bypass -File .\host\toggle.ps1 -Adb 'D:\path\to\adb.exe'
 ```
 
 - `deploy.ps1` 只在线选择唯一设备，可 `-Serial` 指定；把 `run_before.sh` 写到 `/mnt/app/run_before.sh` 并创建 `/mnt/app/lvgl-port/autostart.enabled`。新钩子下次重启生效。
 - 设备侧：`sh /mnt/app/lvgl-port/ctl.sh status|toggle|stop`。`toggle` 发 SIGUSR1，`stop` 恢复原厂并退出 ymd，但保留使能文件；持久禁用请用回滚脚本或自己移走 `run_before.sh`/删除使能标记。
-- 正常运行请用物理 T；`toggle.ps1` 仅用于 ADB 维护/调试。
+- 正常运行请用物理 T：原厂界面3秒内5下进 Launcher，Launcher内1下回原厂。`toggle.ps1`/`ctl.sh toggle` 发 SIGUSR1，故意绕过五连按手势，仅用于 ADB 维护/调试。
 - 自启运行时 USB gadget 保持 **ADB-only**，原厂 UVC 摄像头 gadget 暂不可用。原厂内部 UI 仍可使用；停用钩子并正常重启会恢复原厂 UVC 启动方式。
 
 ## 验证摘要与边界
 
-最终 `ymd 1.4` 已实机冷启动验证：原厂启动→自动切回 ADB→保持原厂界面，`state=stock`、`robot_run=S`、无 demo；首次 `toggle`（与 T 相同的 SIGUSR1 状态机）进入 Launcher，再次返回 stock；最终停在默认原厂。v1.3 阶段已验证真实 T 键多次往返、原厂触摸正常、Launcher 前台超过 128 秒 ADB 仍在线，以及 SIGTERM/SIGKILL demo、SIGKILL ymd 看门狗恢复。`deploy.ps1` 安装→`restore-stock.ps1` 停用→`deploy.ps1` 重装→冷启动也均通过。详见 [docs/AUTOSTART_T10.md](docs/AUTOSTART_T10.md)。
+最终 `ymd 1.6` 已实机验证：有线时第5下立即进入、1下回；拔线4下不进、5下进、1下回；**不插线彻底重启冷启动**后同一手势准确工作，插回线自动恢复 ADB；用户确认通过。日志还量化了旧300ms去抖导致9下才进的问题并验证80ms修正。此前已验证 Launcher 前台超128秒 ADB 在线、原厂触摸正常、SIGTERM/SIGKILL demo/SIGKILL ymd 看门狗恢复、`deploy.ps1`/`restore-stock.ps1` 工具链。详见 [docs/AUTOSTART_T10.md](docs/AUTOSTART_T10.md)。
 
 较早移植阶段已验证：GCC 6.4.1 重建、960×240 显示、物理触摸滑动/点击进入子页面、Flappy Bird 可玩到 Game Over、双缓冲无撕裂。
 
@@ -97,5 +98,7 @@ powershell -ExecutionPolicy Bypass -File .\host\toggle.ps1 -Adb 'D:\path\to\adb.
 - **T 键独占**：ymd 活跃时独占 event2，原厂不能同时收到该设备上的其他按键；停用 ymd 或重启恢复。
 
 ## 致谢与许可
+
+已核对 `albert585/box` main@7a2c8b2：它是 LVGL9 通用 V833 示例，硬编码640×480、旧 event2 键码，第一方源码没有 USB/ADB/UDC 处理（另有 v853/wayland-debug 分支，无 T10 专用实现）。可作为移植参考，但不用于修复本机连接依赖，未合入本工程。
 
 本工程基于全志 V833 Q3 的 LVGL 社区项目分支移植，使用 LVGL 8.2、lv_lib_100ask、FFmpeg、FreeType、ALSA、cJSON、FontAwesome/字体资源等开源组件；各组件的许可文件保留在各自目录。仓库根目录的 [LICENSE](LICENSE) 沿用上游工程的 GPL-3.0。
